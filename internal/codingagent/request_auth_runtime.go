@@ -441,7 +441,6 @@ func composeAPIKeyAuth(providerID string, base ai.ProviderAuth, config providerC
 				if input.Credential.Key != "" {
 					return &ai.AuthCheck{Type: ai.CredentialAPIKey, Source: "stored credential"}, nil
 				}
-				return checkInherited(ctx, input)
 			}
 			if rawKey != "" {
 				if configvalue.IsCommandConfigValue(rawKey) {
@@ -460,7 +459,7 @@ func composeAPIKeyAuth(providerID string, base ai.ProviderAuth, config providerC
 			var result *ai.AuthResult
 			var err error
 			switch {
-			case input.Credential != nil:
+			case input.Credential != nil && (inherited != nil || input.Credential.Key != ""):
 				if inherited != nil {
 					result, err = inherited.Resolve(ctx, input)
 				} else if input.Credential.Key != "" {

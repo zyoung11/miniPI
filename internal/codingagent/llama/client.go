@@ -66,6 +66,8 @@ type LlamaModelInfo struct {
 	Architecture *LlamaModelArchitecture
 	Source       string
 	Meta         *LlamaModelMeta
+	// ContextLength is the trained context length from the GGUF metadata. The router reports it without loading the model.
+	ContextLength *float64
 }
 
 // LlamaServerProps mirrors the /props fields upstream reads.
@@ -138,6 +140,7 @@ func decodeModelInfo(value any) (LlamaModelInfo, bool) {
 		}
 	}
 	info.Source, _ = stringField(value, "source")
+	info.ContextLength = optionalNumber(value, "context_length")
 	if meta, ok := objectField(value, "meta"); ok {
 		if _, isObject := meta.(map[string]any); isObject {
 			info.Meta = &LlamaModelMeta{

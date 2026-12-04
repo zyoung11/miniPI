@@ -3,7 +3,7 @@
 package piversion
 
 // Version is the release line this build reports.
-const Version = "0.1.0"
+const Version = "0.1.1"
 
 // UpstreamVersion is the Pi release whose behavior this build targets.
 const UpstreamVersion = "1.0.3"

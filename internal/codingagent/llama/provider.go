@@ -292,7 +292,7 @@ func positiveSafeInt(value float64, limit int) (int, bool) {
 	return int(value), true
 }
 
-// contextWindowOf is the context window of a model: the loaded size, the configured size, the cached size, the training size, then 128000 (provider.ts contextWindowOf).
+// contextWindowOf is the context window of a model: the loaded size, the configured size, the cached size, the training size, then 128000 (provider.ts contextWindowOf). Unloaded models carry no meta; the router reports their trained context as context_length (upstream #12736).
 func contextWindowOf(model LlamaModelInfo, cachedContextWindow int) int {
 	if model.Meta != nil && model.Meta.NCtx != nil && *model.Meta.NCtx > 0 {
 		return int(*model.Meta.NCtx)
@@ -305,6 +305,9 @@ func contextWindowOf(model LlamaModelInfo, cachedContextWindow int) int {
 	}
 	if model.Meta != nil && model.Meta.NCtxTrain != nil && *model.Meta.NCtxTrain > 0 {
 		return int(*model.Meta.NCtxTrain)
+	}
+	if model.ContextLength != nil && *model.ContextLength > 0 {
+		return int(*model.ContextLength)
 	}
 	return 128000
 }
@@ -540,10 +543,12 @@ func restoredModels(stored *ai.ModelsStoreEntry) ([]Model, []ClassifierModel) {
 
 func (c *LlamaProviderController) refreshModels(refresh RefreshModelsContext) error {
 	cachedContextWindows := map[string]int{}
+	previous := map[string]Model{}
 	if refresh.Stored != nil {
 		restored, restoredClassifiers := restoredModels(refresh.Stored)
 		for _, model := range restored {
 			cachedContextWindows[model.ID] = model.ContextWindow
+			previous[model.ID] = model
 		}
 		for _, model := range restoredClassifiers {
 			cachedContextWindows[model.ID] = model.ContextWindow
@@ -574,7 +579,7 @@ func (c *LlamaProviderController) refreshModels(refresh RefreshModelsContext) er
 		return nil
 	}
 	selectable := selectableModels(catalog, routerAutoload)
-	refreshed, err := classifyModels(ctx, client, selectable, serverURL, cachedContextWindows)
+	refreshed, err := classifyModels(ctx, client, selectable, serverURL, cachedContextWindows, previous)
 	if err != nil || ctx.Err() != nil {
 		return err
 	}
@@ -617,7 +622,7 @@ func selectableModels(catalog []LlamaModelInfo, routerAutoload bool) []LlamaMode
 
 // classifyModels mirrors the Promise.all over selectable models: one joined
 // request per loaded model, results in catalog order, first rejection wins.
-func classifyModels(ctx context.Context, client *LlamaClient, selectable []LlamaModelInfo, serverURL string, cachedContextWindows map[string]int) ([]Model, error) {
+func classifyModels(ctx context.Context, client *LlamaClient, selectable []LlamaModelInfo, serverURL string, cachedContextWindows map[string]int, previous map[string]Model) ([]Model, error) {
 	results := make([]Model, len(selectable))
 	groupCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -629,7 +634,7 @@ func classifyModels(ctx context.Context, client *LlamaClient, selectable []Llama
 		// would need to be loaded, while querying sleeping models may wake them. Those models remain
 		// unclassified until they are loaded or woken and a later catalog refresh discovers them.
 		if model.Status.Value != LlamaModelStatusLoaded {
-			results[index] = toPiModel(model, serverURL, nil, cachedContextWindows[model.ID])
+			results[index] = carryThinking(toPiModel(model, serverURL, nil, cachedContextWindows[model.ID]), previous[model.ID])
 			continue
 		}
 		group.Go(func() {
@@ -642,6 +647,8 @@ func classifyModels(ctx context.Context, client *LlamaClient, selectable []Llama
 			if converted.Compat.SupportsReasoningEffort {
 				if levelMap := ProbeThinkingLevels(groupCtx, serverURL, client.apiKey, model.ID); levelMap != nil {
 					converted.ThinkingLevelMap = ThinkingLevelMapFromProbe(levelMap)
+				} else {
+					converted = carryLevelMap(converted, previous[model.ID])
 				}
 			}
 			results[index] = converted
@@ -649,4 +656,28 @@ func classifyModels(ctx context.Context, client *LlamaClient, selectable []Llama
 	}
 	group.Wait()
 	return results, firstErr
+}
+
+// carryThinking keeps the previous probe results for a model the server cannot describe right now: an unloaded model exposes no chat template, so a refresh must not erase what an earlier probe learned.
+func carryThinking(current, previous Model) Model {
+	if previous.ID == "" {
+		return current
+	}
+	if !current.Reasoning && previous.Reasoning {
+		current.Reasoning = true
+		current.Compat.ThinkingFormat = previous.Compat.ThinkingFormat
+		current.Compat.SupportsReasoningEffort = previous.Compat.SupportsReasoningEffort
+	}
+	if current.ThinkingLevelMap == nil {
+		current.ThinkingLevelMap = previous.ThinkingLevelMap
+	}
+	return current
+}
+
+// carryLevelMap keeps the previous thinkingLevelMap when a level probe learned nothing. A successful probe sets the map before this runs.
+func carryLevelMap(current, previous Model) Model {
+	if current.ThinkingLevelMap == nil {
+		current.ThinkingLevelMap = previous.ThinkingLevelMap
+	}
+	return current
 }
